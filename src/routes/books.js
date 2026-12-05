@@ -131,7 +131,12 @@ function serializeBook(book, userId) {
     description: book.description,
     image: typeof book.image === "string" ? book.image : "",
     ownerName: typeof book.ownerName === "string" ? book.ownerName : null,
-    ownerEmail: typeof book.ownerEmail === "string" ? book.ownerEmail : null,
+    ...(typeof userId === "string" &&
+    userId.length > 0 &&
+    book.ownerId === userId &&
+    typeof book.ownerEmail === "string"
+      ? { ownerEmail: book.ownerEmail }
+      : {}),
     ownerImage: typeof book.ownerImage === "string" ? book.ownerImage : null,
     availableCopies: book.availableCopies ?? 0,
     totalCopies: book.totalCopies ?? book.availableCopies ?? 0,
@@ -238,7 +243,12 @@ export function createBooksRouter({
     const result = await collection.insertOne(book);
     return res
       .status(201)
-      .json({ book: serializeBook({ ...book, _id: result.insertedId }) });
+      .json({
+        book: serializeBook(
+          { ...book, _id: result.insertedId },
+          req.auth.userId,
+        ),
+      });
   });
 
   router.patch("/:id", authenticate, async (req, res) => {
@@ -283,7 +293,7 @@ export function createBooksRouter({
     if (!book) {
       return res.status(404).json({ message: "Book not found." });
     }
-    return res.status(200).json({ book: serializeBook(book) });
+    return res.status(200).json({ book: serializeBook(book, req.auth.userId) });
   });
 
   router.delete("/:id", authenticate, async (req, res) => {

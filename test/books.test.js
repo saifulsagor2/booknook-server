@@ -67,7 +67,11 @@ async function startBooksServer(t, collection, options = {}) {
         if (!userId) {
           return res.status(401).json({ message: "Authentication is required." });
         }
-        req.auth = { userId };
+        req.auth = {
+          userId,
+          name: userId,
+          email: `${userId}@booknook.test`,
+        };
         return next();
       },
     }),
@@ -229,6 +233,47 @@ test("book list and details are public without exposing private books", async (t
     method: "DELETE",
   });
   assert.equal(publicDeleteResponse.status, 401);
+});
+
+test("shared book responses expose creator email only to the owner", async (t) => {
+  const url = await startBooksServer(t, createMemoryCollection());
+  const createdResponse = await fetch(url, {
+    method: "POST",
+    headers: jsonHeaders("reader-one"),
+    body: JSON.stringify({
+      title: "Shared Shelf",
+      author: "A. Reader",
+      category: "Fiction",
+      isShared: true,
+      availableCopies: 1,
+    }),
+  });
+  assert.equal(createdResponse.status, 201);
+  const { book: createdBook } = await createdResponse.json();
+  assert.equal(createdBook.ownerEmail, "reader-one@booknook.test");
+
+  const publicListResponse = await fetch(url);
+  const { books: publicBooks } = await publicListResponse.json();
+  assert.equal(publicBooks[0].ownerName, "reader-one");
+  assert.equal("ownerEmail" in publicBooks[0], false);
+
+  const publicDetailsResponse = await fetch(`${url}/${createdBook.id}`);
+  const { book: publicDetails } = await publicDetailsResponse.json();
+  assert.equal(publicDetails.ownerName, "reader-one");
+  assert.equal("ownerEmail" in publicDetails, false);
+
+  const otherReaderCatalogResponse = await fetch(`${url}/catalog`, {
+    headers: jsonHeaders("reader-two"),
+  });
+  const { books: otherReaderBooks } = await otherReaderCatalogResponse.json();
+  assert.equal(otherReaderBooks[0].ownerName, "reader-one");
+  assert.equal("ownerEmail" in otherReaderBooks[0], false);
+
+  const ownerDetailsResponse = await fetch(`${url}/${createdBook.id}`, {
+    headers: jsonHeaders("reader-one"),
+  });
+  const { book: ownerDetails } = await ownerDetailsResponse.json();
+  assert.equal(ownerDetails.ownerEmail, "reader-one@booknook.test");
 });
 
 test("authenticated book CRUD remains scoped to the owning user", async (t) => {
