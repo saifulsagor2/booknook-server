@@ -27,6 +27,7 @@ export function createApp(clientUrl = process.env.CLIENT_URL, authContext) {
       jwksUrl: new URL("/api/auth/jwks", config.betterAuthUrl).href,
       issuer: config.betterAuthUrl,
       audience: API_JWT_AUDIENCE,
+      logger: authContext.logger,
     });
     app.post("/api/uploads/image", authenticate, async (req, res) => {
       const apiKey = process.env.IMGBB_API_KEY?.trim();

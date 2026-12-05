@@ -10,7 +10,12 @@ import {
 import { createApp } from "../src/app.js";
 import { API_JWT_AUDIENCE } from "../src/config/auth.js";
 
-async function startJwtTestServer(t, audience = API_JWT_AUDIENCE) {
+async function startJwtTestServer(
+  t,
+  audience = API_JWT_AUDIENCE,
+  tokenIssuer,
+  tokenKid,
+) {
   const { publicKey, privateKey } = await generateKeyPair("RS256");
   const jwk = await exportJWK(publicKey);
   jwk.use = "sig";
@@ -35,17 +40,25 @@ async function startJwtTestServer(t, audience = API_JWT_AUDIENCE) {
     email: "reader@booknook.test",
     name: "BookNook Reader",
   })
-    .setProtectedHeader({ alg: "RS256", kid: jwk.kid })
+    .setProtectedHeader({ alg: "RS256", kid: tokenKid ?? jwk.kid })
     .setSubject("reader-123")
-    .setIssuer(issuer)
+    .setIssuer(tokenIssuer ?? issuer)
     .setAudience(audience)
     .setExpirationTime("5m")
     .sign(privateKey);
 
+  const diagnostics = [];
+  const logger = Object.fromEntries(
+    ["error", "info", "warn"].map((level) => [
+      level,
+      (message, details) => diagnostics.push({ level, message, details }),
+    ]),
+  );
   const appServer = createApp("http://localhost:3000", {
     config: {
       betterAuthUrl: issuer,
     },
+    logger,
   }).listen(0, "127.0.0.1");
   await once(appServer, "listening");
   t.after(
@@ -58,11 +71,12 @@ async function startJwtTestServer(t, audience = API_JWT_AUDIENCE) {
   return {
     baseUrl: `http://127.0.0.1:${appServer.address().port}`,
     token,
+    diagnostics,
   };
 }
 
 test("Express accepts only valid Next BetterAuth JWTs on protected profile API", async (t) => {
-  const { baseUrl, token } = await startJwtTestServer(t);
+  const { baseUrl, token, diagnostics } = await startJwtTestServer(t);
 
   const unauthenticated = await fetch(`${baseUrl}/api/me`);
   assert.equal(unauthenticated.status, 401);
@@ -77,6 +91,13 @@ test("Express accepts only valid Next BetterAuth JWTs on protected profile API",
   });
   assert.equal(valid.status, 200);
   assert.equal((await valid.json()).user.id, "reader-123");
+
+  const jwksFetch = diagnostics.find(({ message }) =>
+    message.endsWith("jwks-fetch-completed"),
+  );
+  assert.equal(jwksFetch.details.status, 200);
+  assert.equal(jwksFetch.details.keyCount, 1);
+  assert.deepEqual(jwksFetch.details.algorithms, ["RS256"]);
 });
 
 test("Express JWT configuration uses the Next.js issuer and BookNook audience", () => {
@@ -84,9 +105,67 @@ test("Express JWT configuration uses the Next.js issuer and BookNook audience", 
 });
 
 test("Express rejects a JWT with the wrong audience", async (t) => {
-  const { baseUrl, token } = await startJwtTestServer(t, "different-audience");
+  const { baseUrl, token, diagnostics } = await startJwtTestServer(
+    t,
+    "different-audience",
+  );
   const response = await fetch(`${baseUrl}/api/me`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   assert.equal(response.status, 401);
+
+  const rejection = diagnostics.find(({ message }) =>
+    message.endsWith("jwt-verification-rejected"),
+  );
+  assert.equal(rejection.details.errorCode, "ERR_JWT_CLAIM_VALIDATION_FAILED");
+  assert.equal(rejection.details.failedClaim, "aud");
+  assert.equal(rejection.details.issuerMatches, true);
+  assert.equal(rejection.details.audienceMatches, false);
+  assert.equal(JSON.stringify(diagnostics).includes(token), false);
+});
+
+test("Express diagnostics identify a JWT issuer mismatch without logging claims", async (t) => {
+  const { baseUrl, token, diagnostics } = await startJwtTestServer(
+    t,
+    API_JWT_AUDIENCE,
+    "https://wrong-issuer.example",
+  );
+  const response = await fetch(`${baseUrl}/api/me`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(response.status, 401);
+
+  const rejection = diagnostics.find(({ message }) =>
+    message.endsWith("jwt-verification-rejected"),
+  );
+  assert.equal(rejection.details.errorCode, "ERR_JWT_CLAIM_VALIDATION_FAILED");
+  assert.equal(rejection.details.failedClaim, "iss");
+  assert.equal(rejection.details.issuerMatches, false);
+  assert.equal(rejection.details.audienceMatches, true);
+  assert.equal(JSON.stringify(diagnostics).includes(token), false);
+});
+
+test("Express diagnostics identify a signing-key mismatch without logging key IDs", async (t) => {
+  const mismatchedKid = "unpublished-test-key";
+  const { baseUrl, token, diagnostics } = await startJwtTestServer(
+    t,
+    API_JWT_AUDIENCE,
+    undefined,
+    mismatchedKid,
+  );
+  const response = await fetch(`${baseUrl}/api/me`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(response.status, 401);
+
+  const rejection = diagnostics.find(({ message }) =>
+    message.endsWith("jwt-verification-rejected"),
+  );
+  assert.equal(rejection.details.errorCode, "ERR_JWKS_NO_MATCHING_KEY");
+  assert.equal(rejection.details.jwksKeyIdMatches, false);
+  assert.equal(
+    JSON.stringify(diagnostics).includes(mismatchedKid),
+    false,
+  );
+  assert.equal(JSON.stringify(diagnostics).includes(token), false);
 });
