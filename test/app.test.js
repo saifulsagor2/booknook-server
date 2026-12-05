@@ -45,6 +45,18 @@ test("CORS allows the configured client origin", async (t) => {
     headers: { Origin: "http://localhost:3000" },
   });
 
+  test("Express does not expose BetterAuth endpoints", async (t) => {
+    const server = createApp("http://localhost:3000").listen(0);
+    await once(server, "listening");
+    t.after(() => server.close());
+
+    const address = server.address();
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/api/auth/get-session`,
+    );
+    assert.equal(response.status, 404);
+  });
+
   assert.equal(response.headers.get("access-control-allow-origin"), "http://localhost:3000");
   assert.equal(response.headers.get("access-control-allow-credentials"), "true");
 });
@@ -76,7 +88,7 @@ test("JSON larger than the request limit receives a 413 response", async (t) => 
   const response = await fetch(`http://127.0.0.1:${address.port}/`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ data: "x".repeat(1024 * 1024) }),
+    body: JSON.stringify({ data: "x".repeat(9 * 1024 * 1024) }),
   });
 
   assert.equal(response.status, 413);
@@ -111,7 +123,7 @@ test("central error handling hides internal error details", () => {
 test("environment configuration requires MongoDB and frontend settings", () => {
   assert.throws(
     () => getConfig({}),
-    /Missing required environment variables: MONGODB_URI, MONGODB_DB_NAME, CLIENT_URL, BETTER_AUTH_URL, BETTER_AUTH_SECRET/,
+    /Missing required environment variables: MONGODB_URI, MONGODB_DB_NAME, CLIENT_URL, BETTER_AUTH_URL/,
   );
 });
 
@@ -123,38 +135,8 @@ test("environment configuration rejects an invalid MongoDB URI", () => {
         MONGODB_DB_NAME: "booknook",
         CLIENT_URL: "http://localhost:3000",
         BETTER_AUTH_URL: "http://localhost:8000",
-        BETTER_AUTH_SECRET: "a-secure-test-secret-that-is-at-least-32-characters",
       }),
     /MONGODB_URI must use mongodb/,
-  );
-});
-
-test("environment configuration requires a strong Better Auth secret", () => {
-  assert.throws(
-    () =>
-      getConfig({
-        MONGODB_URI: "mongodb://localhost:27017",
-        MONGODB_DB_NAME: "booknook",
-        CLIENT_URL: "http://localhost:3000",
-        BETTER_AUTH_URL: "http://localhost:8000",
-        BETTER_AUTH_SECRET: "too-short",
-      }),
-    /BETTER_AUTH_SECRET must be at least 32 characters/,
-  );
-});
-
-test("environment configuration requires Google credentials as a pair", () => {
-  assert.throws(
-    () =>
-      getConfig({
-        MONGODB_URI: "mongodb://localhost:27017",
-        MONGODB_DB_NAME: "booknook",
-        CLIENT_URL: "http://localhost:3000",
-        BETTER_AUTH_URL: "http://localhost:8000",
-        BETTER_AUTH_SECRET: "a-secure-test-secret-that-is-at-least-32-characters",
-        GOOGLE_CLIENT_ID: "test-google-client-id",
-      }),
-    /GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must both be configured/,
   );
 });
 
@@ -164,8 +146,19 @@ test("environment configuration validates port and returns normalized settings",
     MONGODB_DB_NAME: "booknook",
     CLIENT_URL: "http://localhost:3000",
     BETTER_AUTH_URL: "http://localhost:8000",
-    BETTER_AUTH_SECRET: "a-secure-test-secret-that-is-at-least-32-characters",
     PORT: "",
+  });
+
+  test("environment configuration treats BetterAuth issuer as a normalized frontend origin", () => {
+    const config = getConfig({
+      MONGODB_URI: "mongodb://localhost:27017",
+      MONGODB_DB_NAME: "booknook",
+      CLIENT_URL: "http://localhost:3000/",
+      BETTER_AUTH_URL: "http://localhost:3000/",
+      PORT: "",
+    });
+    assert.equal(config.clientUrl, "http://localhost:3000");
+    assert.equal(config.betterAuthUrl, "http://localhost:3000");
   });
   assert.equal(defaults.port, 8000);
 
@@ -175,7 +168,6 @@ test("environment configuration validates port and returns normalized settings",
       MONGODB_DB_NAME: "booknook",
       CLIENT_URL: "http://localhost:3000/",
       BETTER_AUTH_URL: "http://localhost:8000/",
-      BETTER_AUTH_SECRET: "a-secure-test-secret-that-is-at-least-32-characters",
       PORT: "8001",
     }),
     {
@@ -184,9 +176,6 @@ test("environment configuration validates port and returns normalized settings",
       mongoDbName: "booknook",
       clientUrl: "http://localhost:3000",
       betterAuthUrl: "http://localhost:8000",
-      betterAuthSecret: "a-secure-test-secret-that-is-at-least-32-characters",
-      googleClientId: undefined,
-      googleClientSecret: undefined,
     },
   );
   assert.throws(
@@ -196,7 +185,6 @@ test("environment configuration validates port and returns normalized settings",
         MONGODB_DB_NAME: "booknook",
         CLIENT_URL: "http://localhost:3000",
         BETTER_AUTH_URL: "http://localhost:8000",
-        BETTER_AUTH_SECRET: "a-secure-test-secret-that-is-at-least-32-characters",
         PORT: "70000",
       }),
     /PORT must be an integer/,

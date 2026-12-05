@@ -17,9 +17,9 @@ test("startup errors include their message and code without MongoDB credentials"
 test("startup errors retain missing configuration details", () => {
   assert.equal(
     formatStartupError(
-      new Error("Missing required environment variables: BETTER_AUTH_URL, BETTER_AUTH_SECRET"),
+      new Error("Missing required environment variables: BETTER_AUTH_URL"),
     ),
-    "Failed to start the BookNook API: Missing required environment variables: BETTER_AUTH_URL, BETTER_AUTH_SECRET",
+    "Failed to start the BookNook API: Missing required environment variables: BETTER_AUTH_URL",
   );
 });
 

@@ -19,8 +19,12 @@ function serializeBorrow(borrow) {
     id: borrow._id.toString(),
     bookId: borrow.bookId.toString(),
     book: borrow.book,
+    borrowerName: borrow.borrowerName ?? null,
+    borrowerEmail: borrow.borrowerEmail ?? null,
+    borrowerImage: borrow.borrowerImage ?? null,
     status: borrow.status,
     borrowedAt: borrow.borrowedAt,
+    expectedReturnAt: borrow.expectedReturnAt ?? null,
     returnedAt: borrow.returnedAt,
   };
 }
@@ -87,6 +91,14 @@ export function createBorrowsRouter({
           throw new BorrowingError(403, "You cannot borrow your own book.");
         }
 
+        if (typeof book.totalCopies !== "number") {
+          await booksCollection.updateOne(
+            { _id: bookId },
+            { $set: { totalCopies: book.availableCopies } },
+            { session },
+          );
+        }
+
         const stockUpdate = await booksCollection.updateOne(
           {
             _id: bookId,
@@ -101,17 +113,26 @@ export function createBorrowsRouter({
           throw new BorrowingError(409, "No copies are currently available.");
         }
 
+        const borrowedAt = new Date();
+        const expectedReturnAt = new Date(
+          borrowedAt.getTime() + 7 * 24 * 60 * 60 * 1000,
+        );
         const borrow = {
           bookId,
           borrowerId,
+          borrowerName: req.auth.name,
+          borrowerEmail: req.auth.email,
+          borrowerImage: req.auth.image,
           book: {
             title: book.title,
             author: book.author,
             category: book.category,
             description: book.description ?? "",
+            image: typeof book.image === "string" ? book.image : "",
           },
           status: "active",
-          borrowedAt: new Date(),
+          borrowedAt,
+          expectedReturnAt,
           returnedAt: null,
         };
         const result = await borrowsCollection.insertOne(borrow, { session });
@@ -155,6 +176,26 @@ export function createBorrowsRouter({
         );
         if (result.matchedCount !== 1) {
           throw new BorrowingError(409, "This book has already been returned.");
+        }
+
+        const book = await booksCollection.findOne(
+          { _id: existing.bookId },
+          { session },
+        );
+        if (!book) {
+          throw new BorrowingError(409, "The book is no longer available to return.");
+        }
+
+        if (typeof book.totalCopies !== "number") {
+          await booksCollection.updateOne(
+            { _id: existing.bookId },
+            {
+              $set: { totalCopies: (book.availableCopies ?? 0) + 1 },
+            },
+            { session },
+          );
+        } else if ((book.availableCopies ?? 0) >= book.totalCopies) {
+          throw new BorrowingError(409, "The available copy count is already complete.");
         }
 
         const stockUpdate = await booksCollection.updateOne(

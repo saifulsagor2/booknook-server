@@ -21,6 +21,7 @@ export function requireAuth({ jwksUrl, issuer, audience }) {
         userId: payload.sub,
         email: typeof payload.email === "string" ? payload.email : null,
         name: typeof payload.name === "string" ? payload.name : null,
+        image: typeof payload.image === "string" ? payload.image : null,
       };
       return next();
     } catch {

@@ -1,6 +1,5 @@
 import cors from "cors";
 import express from "express";
-import { toNodeHandler } from "better-auth/node";
 import { errorHandler } from "./middleware/error-handler.js";
 import { API_JWT_AUDIENCE } from "./config/auth.js";
 import { requireAuth } from "./middleware/require-auth.js";
@@ -18,16 +17,48 @@ export function createApp(clientUrl = process.env.CLIENT_URL, authContext) {
       allowedHeaders: ["Content-Type", "Authorization"],
     }),
   );
+  app.use(express.json({ limit: "8mb" }));
 
   let booksRouter;
   let borrowsRouter;
   if (authContext) {
-    const { auth, config, database, client } = authContext;
-    app.all("/api/auth/*splat", toNodeHandler(auth));
+    const { config, database, client } = authContext;
     const authenticate = requireAuth({
       jwksUrl: new URL("/api/auth/jwks", config.betterAuthUrl).href,
       issuer: config.betterAuthUrl,
       audience: API_JWT_AUDIENCE,
+    });
+    app.post("/api/uploads/image", authenticate, async (req, res) => {
+      const apiKey = process.env.IMGBB_API_KEY?.trim();
+      if (!apiKey) {
+        return res.status(503).json({ message: "Image upload is not configured." });
+      }
+      const data = typeof req.body?.data === "string" ? req.body.data : "";
+      const commaIndex = data.indexOf(",");
+      const base64 = commaIndex >= 0 ? data.slice(commaIndex + 1) : data;
+      if (!/^data:image\/(jpeg|png|webp);base64,/i.test(data) || base64.length > 7_000_000) {
+        return res.status(400).json({ message: "A JPEG, PNG or WebP image smaller than 5 MB is required." });
+      }
+
+      try {
+        const formData = new FormData();
+        formData.set("key", apiKey);
+        formData.set("image", base64);
+        const response = await fetch("https://api.imgbb.com/1/upload", {
+          method: "POST",
+          body: formData,
+        });
+        const result = await response.json();
+        if (!response.ok || result?.success !== true || typeof result?.data?.url !== "string") {
+          return res.status(502).json({ message: "The image host rejected the upload." });
+        }
+        return res.status(201).json({
+          url: result.data.url,
+          deleteUrl: typeof result.data.delete_url === "string" ? result.data.delete_url : null,
+        });
+      } catch {
+        return res.status(502).json({ message: "The image host could not be reached." });
+      }
     });
     app.get(
       "/api/me",
@@ -38,6 +69,7 @@ export function createApp(clientUrl = process.env.CLIENT_URL, authContext) {
             id: req.auth.userId,
             email: req.auth.email,
             name: req.auth.name,
+            image: req.auth.image,
           },
         });
       },
@@ -62,7 +94,6 @@ export function createApp(clientUrl = process.env.CLIENT_URL, authContext) {
     }
   }
 
-  app.use(express.json({ limit: "1mb" }));
   if (booksRouter) {
     app.use("/api/books", booksRouter);
   }

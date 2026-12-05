@@ -7,6 +7,8 @@ const fields = {
   category: { label: "Category", maxLength: 60, required: true },
   description: { label: "Description", maxLength: 1200, required: false },
   availableCopies: { label: "Available copies", required: false },
+  totalCopies: { label: "Total copies", required: false },
+  image: { label: "Book image", maxLength: 2048, required: false },
   isShared: { label: "Catalog sharing", required: false },
 };
 
@@ -47,6 +49,14 @@ function parseBookInput(body, partial = false) {
       continue;
     }
 
+    if (field === "totalCopies") {
+      if (!Number.isSafeInteger(value) || value < 0 || value > 10000) {
+        return { error: "Total copies must be a whole number between 0 and 10000." };
+      }
+      input[field] = value;
+      continue;
+    }
+
     if (field === "isShared") {
       if (typeof value !== "boolean") {
         return { error: "Catalog sharing must be true or false." };
@@ -69,7 +79,40 @@ function parseBookInput(body, partial = false) {
       };
     }
 
+    if (field === "category") {
+      const allowedCategories = ["Fiction", "Science", "History", "Kids", "Others"];
+      if (!allowedCategories.includes(trimmedValue)) {
+        return { error: "Category must be Fiction, Science, History, Kids or Others." };
+      }
+    }
+
+    if (field === "image" && trimmedValue) {
+      try {
+        const imageUrl = new URL(trimmedValue);
+        if (imageUrl.protocol !== "http:" && imageUrl.protocol !== "https:") {
+          return { error: "Book image must use HTTP or HTTPS." };
+        }
+      } catch {
+        return { error: "Book image must be a valid URL." };
+      }
+    }
+
     input[field] = trimmedValue;
+  }
+
+  const availableCopies =
+    input.availableCopies ?? (partial ? undefined : 0);
+  const totalCopies =
+    input.totalCopies ?? (partial ? undefined : availableCopies);
+  if (totalCopies !== undefined && availableCopies !== undefined &&
+      availableCopies > totalCopies) {
+    return { error: "Available copies cannot exceed total copies." };
+  }
+  if (totalCopies !== undefined) {
+    input.totalCopies = totalCopies;
+  }
+  if (availableCopies !== undefined) {
+    input.availableCopies = availableCopies;
   }
 
   return { input };
@@ -86,7 +129,12 @@ function serializeBook(book, userId) {
     author: book.author,
     category: book.category,
     description: book.description,
+    image: typeof book.image === "string" ? book.image : "",
+    ownerName: typeof book.ownerName === "string" ? book.ownerName : null,
+    ownerEmail: typeof book.ownerEmail === "string" ? book.ownerEmail : null,
+    ownerImage: typeof book.ownerImage === "string" ? book.ownerImage : null,
     availableCopies: book.availableCopies ?? 0,
+    totalCopies: book.totalCopies ?? book.availableCopies ?? 0,
     isShared: book.isShared === true,
     canBorrow: Boolean(userId && book.ownerId !== userId && book.isShared === true),
     createdAt: book.createdAt,
@@ -159,10 +207,13 @@ export function createBooksRouter({
     const filter = req.auth?.userId
       ? { ownerId: req.auth.userId }
       : { isShared: true };
-    const books = await collection
+    let cursor = collection
       .find(filter)
-      .sort({ createdAt: -1, _id: -1 })
-      .toArray();
+      .sort({ createdAt: -1, _id: -1 });
+    if (req.query.limit === "6" && req.query.latest === "1") {
+      cursor = cursor.limit(6);
+    }
+    const books = await cursor.toArray();
     res.status(200).json({
       books: books.map((book) => serializeBook(book, req.auth?.userId)),
     });
@@ -178,6 +229,9 @@ export function createBooksRouter({
     const book = {
       ...parsed.input,
       ownerId: req.auth.userId,
+      ownerName: req.auth.name,
+      ownerEmail: req.auth.email,
+      ownerImage: req.auth.image,
       createdAt: now,
       updatedAt: now,
     };
@@ -197,6 +251,25 @@ export function createBooksRouter({
     if (parsed.error) {
       return res.status(400).json({ message: parsed.error });
     }
+
+    const existing = await collection.findOne({
+      _id: id,
+      ownerId: req.auth.userId,
+    });
+    if (!existing) {
+      return res.status(404).json({ message: "Book not found." });
+    }
+    const finalAvailableCopies =
+      parsed.input.availableCopies ?? existing.availableCopies ?? 0;
+    const finalTotalCopies =
+      parsed.input.totalCopies ?? existing.totalCopies ?? finalAvailableCopies;
+    if (finalAvailableCopies > finalTotalCopies) {
+      return res.status(400).json({
+        message: "Available copies cannot exceed total copies.",
+      });
+    }
+    parsed.input.availableCopies = finalAvailableCopies;
+    parsed.input.totalCopies = finalTotalCopies;
 
     const result = await collection.updateOne(
       { _id: id, ownerId: req.auth.userId },

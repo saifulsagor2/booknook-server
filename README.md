@@ -4,7 +4,7 @@ The BookNook backend is a standalone Express API using the MongoDB Native Driver
 
 ## Requirements
 
-- Node.js 20 or newer
+- Node.js 20.19 or newer (required by the installed MongoDB Node.js driver)
 - A MongoDB deployment, such as MongoDB Atlas
 
 ## Setup
@@ -16,35 +16,33 @@ npm install
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Configure these values in `.env`:
+Configure these values in the server's private `.env` for local development and in **Render → your Web Service → Environment** for production:
 
-| Variable | Required | Purpose |
-| --- | --- | --- |
-| `MONGODB_URI` | Yes | MongoDB connection string; contains private credentials |
-| `MONGODB_DB_NAME` | Yes | Database used by BookNook and Better Auth |
-| `CLIENT_URL` | Yes | Exact frontend origin allowed by CORS and Better Auth |
-| `BETTER_AUTH_URL` | Yes | Public origin used by Better Auth |
-| `BETTER_AUTH_SECRET` | Yes | High-entropy secret of at least 32 characters |
-| `PORT` | No | HTTP port; defaults to `8000` |
-| `GOOGLE_CLIENT_ID` | No | Google OAuth client ID; configure with its secret |
-| `GOOGLE_CLIENT_SECRET` | No | Google OAuth client secret; configure with its ID |
+| Variable | Required | Configure in | Purpose |
+| --- | --- | --- | --- |
+| `MONGODB_URI` | Yes | Local `.env`; Render Environment | Atlas connection URI. Treat it as a secret. |
+| `MONGODB_DB_NAME` | Yes | Local `.env`; Render Environment | Explicit database name used by BookNook and Better Auth. |
+| `CLIENT_URL` | Yes | Local `.env`; Render Environment | Exact frontend origin allowed by CORS and Better Auth. |
+| `BETTER_AUTH_URL` | Yes | Local `.env`; Render Environment | Public Better Auth origin and JWT issuer; for this deployment, use the frontend origin because Vercel proxies `/api/*` to Render. |
+| `PORT` | No | Render supplies it; optional in local `.env` | HTTP port. The local default is `8000`; do not hardcode a production port. |
+| `IMGBB_API_KEY` | Only for real book image uploads | Local `.env`; Render Environment | Server-side ImgBB API key. The key is not exposed to browser code. |
 
-Generate a Better Auth secret with `openssl rand -base64 32`. Keep `.env` private and never commit credentials.
+Generate a Better Auth secret locally, for example with `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`. Enter it directly into the private Render environment settings; do not put it in the frontend, source code, Git, or chat. Never commit `.env`.
 
-Google sign-in is enabled when both Google variables are set. In Google Cloud Console, allow the redirect URI `${BETTER_AUTH_URL}/api/auth/callback/google` (for local development, `http://localhost:3000/api/auth/callback/google`).
+Google sign-in is enabled only when both Google variables are set. The implementation uses `BETTER_AUTH_URL` to construct the callback, so the production redirect URI is `<BETTER_AUTH_URL>/api/auth/callback/google`. For local development it is `http://localhost:3000/api/auth/callback/google`. See [Google OAuth (optional)](#google-oauth-optional) for setup.
 
 Better Auth stores users, sessions, accounts, verifications, and signing keys in the existing `MONGODB_DB_NAME` database. It does not create a separate authentication database.
 
 ## MongoDB Atlas configuration
 
-1. Create an Atlas cluster that supports multi-document transactions (a replica set or sharded cluster).
-2. Create a dedicated database user with read/write access to the BookNook database. Do not use Atlas account credentials as application credentials.
-3. In Atlas Network Access, allow the backend host's outbound IP addresses. Avoid allowing access from every IP address unless the deployment environment requires it and the risk is understood.
-4. In Atlas, choose **Connect → Drivers** and copy the connection string into `MONGODB_URI`. It should use the `mongodb+srv://` scheme. URL-encode special characters in the database user's password.
-5. Set `MONGODB_DB_NAME` to the database name BookNook should use (for example, `booknook`). The backend selects this database explicitly; the URI does not need to select a database.
-6. Store both values in the backend host's private environment settings, never in source control or frontend environment variables.
+1. In MongoDB Atlas, create or select a project and create a cluster. Choose a deployment that supports multi-document transactions; transactions require a replica set or sharded cluster, not a standalone server. Confirm transaction support for the selected Atlas tier.
+2. Under **Security → Database Access**, create a dedicated database user for the application. Grant the minimum required role, `readWrite` on the BookNook database. Do not use your Atlas console account as the application user.
+3. Under **Security → Network Access**, add the Render service's outbound IP addresses/ranges. Use fixed outbound IPs if available for your Render plan; avoid `0.0.0.0/0` for production. Add your development machine's current public IP only if you need local development access, and remove temporary access when no longer needed.
+4. In the cluster, choose **Connect → Drivers**, select the Node.js driver, and copy the `mongodb+srv://` URI. Replace its username/password placeholders with the database user's credentials; URL-encode special characters in the password.
+5. In Render's private environment settings, set `MONGODB_URI` to that URI and `MONGODB_DB_NAME` to the intended database name (for example, `booknook`). The application selects this database explicitly, so the URI does not need to contain a database name.
+6. On startup the backend connects and pings the selected database. The application uses `books` and `borrows`; Better Auth stores its own collections in the same database. Do not manually create collections unless operational policy requires it.
 
-The backend creates and uses the `books` and `borrows` collections in that database. Better Auth uses the same database for its own collections. Borrow and return operations use transactions, so a standalone MongoDB server without transaction support is not sufficient.
+Borrow and return operations use transactions to keep loan records and available-copy counts consistent. A local standalone `mongod` is therefore not sufficient for testing those operations against a real database.
 
 ## Development
 
@@ -56,13 +54,13 @@ The server validates its environment settings and verifies the MongoDB connectio
 
 ## API
 
-All book and borrowing endpoints require a Better Auth JWT in the `Authorization: Bearer <token>` header.
+Book creation, updates, deletion, catalog-detail requests, and all borrowing endpoints require a Better Auth JWT in the `Authorization: Bearer <token>` header. `GET /api/books` is public: without a token it lists explicitly shared books, and with a token it lists the signed-in user's books. `GET /api/books/:id` is also public for shared books; an owner can access their own book with a token.
 
 | Method and path | Behavior |
 | --- | --- |
-| `GET /api/books` | List the signed-in user's books |
-| `GET /api/books/:id` | Get a book owned by the user or explicitly shared by its owner |
-| `POST /api/books` | Create a book with `title`, `author`, `category`, and optional `description`, `availableCopies`, and `isShared` |
+| `GET /api/books` | Publicly list shared books, or list the signed-in user's books with a JWT |
+| `GET /api/books/:id` | Get an explicitly shared book publicly, or an owned book with a JWT |
+| `POST /api/books` | Create a book with required `title`, `author`, and `category`; `image`, `availableCopies`, `totalCopies`, `description`, and `isShared` are optional |
 | `PATCH /api/books/:id` | Update supplied fields on an owned book |
 | `DELETE /api/books/:id` | Delete an owned book if it has no active loans |
 | `GET /api/books/catalog` | List books owners have explicitly shared |
@@ -76,24 +74,69 @@ Books are private by default. Book creation and updates validate field types and
 
 ## Image hosting
 
-Book image upload and image-hosting integration are not implemented. No image provider or related environment variables are currently configured.
+Authenticated clients upload JPEG, PNG, or WebP image data to `POST /api/uploads/image`. The backend forwards it to ImgBB and returns the hosted image URL. Set `IMGBB_API_KEY` in the server's private local `.env` or Render environment; the key is never sent to client code. The endpoint returns an explicit error when the provider is not configured or rejects an upload.
 
-## Deployment
+## Render deployment
 
-For Render, create a Web Service from the `booknook-server` repository with Node.js 20 or newer, build command `npm ci`, and start command `npm start`. Set the required environment variables listed above in the Render dashboard, plus `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` together only if Google sign-in is enabled. Set both `CLIENT_URL` and `BETTER_AUTH_URL` to the exact public Vercel frontend origin. Vercel rewrites browser `/api/*` requests to the Render API, so Better Auth cookies and OAuth callbacks remain on the frontend origin. Render supplies `PORT`; the server uses it when present. Configure the health check path as `/health`.
+The backend listens on `process.env.PORT` and exposes `GET /health`. It has no provider-specific manifest; configure the existing service in the Render dashboard.
 
-If Google sign-in is enabled, configure both Google credentials and allow `${BETTER_AUTH_URL}/api/auth/callback/google` in Google Cloud Console. This repository has no provider-specific deployment configuration, and a production deployment has not been verified. See [MongoDB Atlas configuration](#mongodb-atlas-configuration) for database and transaction requirements.
+1. Create or link the Vercel frontend project first and note its stable production origin. Follow the client [Vercel deployment guide](https://github.com/saifulsagor2/booknook-client#vercel-deployment); you can deploy the frontend after the backend is ready.
+2. Create the Atlas cluster, database user, and network access entry as described in [MongoDB Atlas configuration](#mongodb-atlas-configuration).
+3. In Render, choose **New → Web Service**, connect the `booknook-server` repository, select its production branch (`main`), and use the repository root.
+4. Choose the Node runtime with Node.js 20.19 or newer. Set **Build Command** to `npm ci`, **Start Command** to `npm start`, and **Health Check Path** to `/health`. The committed `package-lock.json` supports `npm ci`. Render supplies `PORT`; do not set a fixed port.
+5. Add the required variables from the table above in **Environment**. Set `CLIENT_URL` and `BETTER_AUTH_URL` to the exact stable Vercel frontend origin, such as `https://<your-project>.vercel.app` (no path or trailing slash). Set the Atlas URI and database name. Add Google variables only if enabling Google sign-in.
+6. Save and deploy. Review Render's deployment logs for successful database connection and the listening message; never paste secret values into logs or support messages.
+7. Open `https://<your-service>.onrender.com/health` and confirm HTTP 200. Then set `NEXT_PUBLIC_API_URL` in Vercel and deploy the frontend.
 
-### Post-deployment verification
+The browser calls the frontend's same-origin `/api/*` paths; Vercel rewrites those paths to Render. Consequently, `CLIENT_URL` (CORS/trusted origin), `BETTER_AUTH_URL` (Better Auth base URL/JWT issuer), and the Google OAuth callback all use the public frontend origin, not the Render origin.
 
-These are checks to perform after deploying; production behavior has not yet been verified:
+## Google OAuth (optional)
 
-- Confirm the service starts and `GET /health` returns HTTP 200.
-- Send a CORS preflight request from the deployed frontend origin and confirm that origin is allowed; requests from other origins should not receive credentialed CORS access.
-- Confirm `GET /api/books` without a bearer token returns 401, then register/login and verify an authenticated JWT request succeeds.
-- Using a disposable test account and database, create, list, view, update, and delete an owned book; confirm ownership restrictions for a second account.
-- Borrow a shared book and confirm stock decreases, duplicate active borrowing is rejected, and return restores stock while preserving history.
-- Confirm the frontend can refresh nested routes and complete these workflows without browser CORS, network, or authentication errors.
+Google OAuth is configured by the Next.js BetterAuth server. It is enabled only when both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set in the Next.js private environment. No credentials are included in the repository.
+
+1. In Google Cloud Console, configure the OAuth consent screen and create an **OAuth client ID → Web application**.
+2. Under **Authorized redirect URIs**, add the exact production callback:
+
+   ```text
+   https://<your-stable-vercel-origin>/api/auth/callback/google
+   ```
+
+   This must match `BETTER_AUTH_URL` plus `/api/auth/callback/google`. For local development, add `http://localhost:3000/api/auth/callback/google` as a separate URI if needed.
+3. Configure `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` together in Vercel's private Next.js environment settings. Never put either value in browser variables or Git.
+4. With an External audience in Testing mode, Google generally limits sign-in to listed test users. This app uses Better Auth's default `openid`, `email`, and `profile` scopes; Google's Sign in with Google exception means an account does not need to be listed as a test user when only these scopes are requested. Add the examiner as a test user if you add other scopes, or publish the app to allow general access. Production branding or sensitive/restricted scopes may require verification. Complete a real sign-in to verify the redirect and session.
+
+See the [official Better Auth Google provider guide](https://www.better-auth.com/docs/authentication/google). Email/password remains available when Google OAuth is not configured.
+
+## Authentication and JWT configuration
+
+The BetterAuth server runs in the Next.js App Router and uses the existing MongoDB database through `mongodbAdapter`. Browser sessions are stored through the same-origin `/api/auth/*` route, while the frontend requests a JWT with the BetterAuth JWT client plugin. The Express backend verifies that JWT through the Next.js BetterAuth JWKS endpoint and checks the configured issuer and `booknook-api` audience. Tokens expire after 15 minutes. BetterAuth secrets belong in Next.js private environment settings; Express does not need or store `BETTER_AUTH_SECRET`.
+
+## Production smoke-test checklist
+
+Run against the deployed services with a disposable/staging database and test users. These are instructions, not claims that production verification has passed.
+
+- [ ] Confirm the API root and `GET /health` return HTTP 200.
+- [ ] Confirm the frontend origin can make requests through Vercel's `/api/*` rewrite; a CORS preflight from the configured origin is allowed, and an unrelated origin is not granted credentialed access.
+- [ ] Confirm an unauthenticated `GET /api/books` returns 401.
+- [ ] Register account A, log in, reload a protected page to confirm the session persists, then log out and confirm protected access is denied.
+- [ ] Create a book as account A; list it, view its details, edit it, and delete it when it has no active loans.
+- [ ] As account B, verify account A's private book cannot be viewed or changed; verify shared-book access follows its sharing setting and ownership is never taken from client input.
+- [ ] Share an available book as account A, borrow it as account B, and verify available copies decrease and the loan appears in My Borrows.
+- [ ] Verify a second active borrow by the same user is rejected, a zero-stock book cannot be borrowed, and a book owner cannot borrow their own book.
+- [ ] Return the loan; verify available copies increase once and the returned loan remains in history. Verify a repeated return is rejected.
+- [ ] Confirm My Books and My Borrows show the expected records and dates.
+- [ ] If Google OAuth is enabled, complete Google sign-in and verify the callback returns to the stable frontend origin.
+- [ ] Check the browser console and network panel for failed requests, CORS errors, or authentication errors.
+
+## Local production and tests
+
+```sh
+npm ci
+npm test
+npm start
+```
+
+For frontend checks, see the client [README](https://github.com/saifulsagor2/booknook-client#quality-checks-and-production). A live database is not needed for the backend automated tests; those tests use test doubles and do not replace the deployed MongoDB transaction smoke test.
 
 ## Scripts
 

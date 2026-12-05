@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { createServer as createTcpServer } from "node:net";
 import { once } from "node:events";
 import express from "express";
-import { betterAuth } from "better-auth/minimal";
 import { ObjectId } from "mongodb";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import test from "node:test";
 import { createApp } from "../src/app.js";
-import { getAuthOptions } from "../src/config/auth.js";
+import { API_JWT_AUDIENCE } from "../src/config/auth.js";
 import { createBooksRouter } from "../src/routes/books.js";
 import { errorHandler } from "../src/middleware/error-handler.js";
 
@@ -87,33 +85,43 @@ async function startBooksServer(t, collection, options = {}) {
   return `http://127.0.0.1:${server.address().port}/api/books`;
 }
 
-async function getAvailablePort() {
-  const server = createTcpServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const port = server.address().port;
-  await new Promise((resolve, reject) => {
-    server.close((error) => (error ? reject(error) : resolve()));
-  });
-  return port;
-}
-
 async function startIntegratedBooksServer(t, collection) {
-  const port = await getAvailablePort();
-  const config = {
-    betterAuthUrl: `http://127.0.0.1:${port}`,
-    betterAuthSecret: "phase-five-test-secret-with-at-least-thirty-two-characters",
-    clientUrl: "http://localhost:3000",
-    googleClientId: undefined,
-    googleClientSecret: undefined,
-  };
-  const auth = betterAuth(getAuthOptions(config));
-  const app = createApp(config.clientUrl, {
-    auth,
-    config,
+  const { publicKey, privateKey } = await generateKeyPair("RS256");
+  const jwk = await exportJWK(publicKey);
+  jwk.use = "sig";
+  jwk.alg = "RS256";
+  jwk.kid = "booknook-next-auth-books";
+
+  const jwksApp = express();
+  jwksApp.get("/api/auth/jwks", (_req, res) => {
+    res.json({ keys: [jwk] });
+  });
+  const jwksServer = jwksApp.listen(0, "127.0.0.1");
+  await once(jwksServer, "listening");
+  t.after(
+    () =>
+      new Promise((resolve, reject) => {
+        jwksServer.close((error) => (error ? reject(error) : resolve()));
+      }),
+  );
+
+  const issuer = `http://127.0.0.1:${jwksServer.address().port}`;
+  const token = await new SignJWT({
+    email: "reader@booknook.test",
+    name: "BookNook Reader",
+  })
+    .setProtectedHeader({ alg: "RS256", kid: jwk.kid })
+    .setSubject("reader-next")
+    .setIssuer(issuer)
+    .setAudience(API_JWT_AUDIENCE)
+    .setExpirationTime("5m")
+    .sign(privateKey);
+
+  const app = createApp("http://localhost:3000", {
+    config: { betterAuthUrl: issuer },
     database: { collection: () => collection },
   });
-  const server = app.listen(port, "127.0.0.1");
+  const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(
     () =>
@@ -121,7 +129,10 @@ async function startIntegratedBooksServer(t, collection) {
         server.close((error) => (error ? reject(error) : resolve()));
       }),
   );
-  return { baseUrl: config.betterAuthUrl, clientUrl: config.clientUrl };
+  return {
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
+    token,
+  };
 }
 
 function jsonHeaders(userId) {
@@ -131,34 +142,11 @@ function jsonHeaders(userId) {
   };
 }
 
-test("the integrated books route parses JSON after Better Auth verifies the JWT", async (t) => {
-  const { baseUrl, clientUrl } = await startIntegratedBooksServer(
+test("the integrated books route parses JSON after Next BetterAuth JWT verification", async (t) => {
+  const { baseUrl, token } = await startIntegratedBooksServer(
     t,
     createMemoryCollection(),
   );
-  const registration = await fetch(`${baseUrl}/api/auth/sign-up/email`, {
-    method: "POST",
-    headers: {
-      Origin: clientUrl,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      name: "BookNook Test Reader",
-      email: `phase-five-${randomUUID()}@booknook.test`,
-      password: "BookNook-Test-Password-2026!",
-    }),
-  });
-  assert.equal(registration.status, 200);
-
-  const cookie = registration.headers
-    .getSetCookie()
-    .map((value) => value.split(";")[0])
-    .join("; ");
-  const tokenResponse = await fetch(`${baseUrl}/api/auth/token`, {
-    headers: { Origin: clientUrl, Cookie: cookie },
-  });
-  assert.equal(tokenResponse.status, 200);
-  const { token } = await tokenResponse.json();
 
   const response = await fetch(`${baseUrl}/api/books`, {
     method: "POST",
@@ -169,7 +157,7 @@ test("the integrated books route parses JSON after Better Auth verifies the JWT"
     body: JSON.stringify({
       title: "A Test Book",
       author: "A. Reader",
-      category: "Testing",
+      category: "Others",
     }),
   });
   assert.equal(response.status, 201);
@@ -332,7 +320,7 @@ test("book creation validates fields and does not accept a client-supplied owner
     body: JSON.stringify({
       title: "A Map of Small Things",
       author: "Jonah Wren",
-      category: "Reflection",
+      category: "Fiction",
       ownerId: "reader-two",
     }),
   });
@@ -408,6 +396,19 @@ test("only explicitly shared books appear in the authenticated catalog", async (
     }),
   });
   assert.equal(invalidCopies.status, 400);
+
+  const unavailableAboveTotal = await fetch(url, {
+    method: "POST",
+    headers: jsonHeaders("reader-one"),
+    body: JSON.stringify({
+      title: "Invalid Total",
+      author: "A. Reader",
+      category: "Fiction",
+      totalCopies: 1,
+      availableCopies: 2,
+    }),
+  });
+  assert.equal(unavailableAboveTotal.status, 400);
 });
 
 test("a book with an active loan cannot be removed", async (t) => {
